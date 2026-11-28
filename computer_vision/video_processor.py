@@ -100,10 +100,12 @@ def process_video(video_path, video_id=None):
     records = []
     unique_ids = set()
     frame_index = 0
+    processed_frame_ids = set()
 
     for result in results:
 
         frame_index += 1
+        processed_frame_ids.add(frame_index)
 
         if result.boxes is None or result.boxes.id is None:
             continue
@@ -168,6 +170,8 @@ def process_video(video_path, video_id=None):
     print("Detection records:", len(records))
     print("Unique track IDs:", len(unique_ids))
     print("Tracking JSON:", json_path)
+    print("Frames with detections:", len(set(r["frame"] for r in records)))
+    print("Empty frames (no detections):", frame_index - len(set(r["frame"] for r in records)))
 
     return {
         "video_id": video_id,
@@ -182,7 +186,9 @@ def process_video(video_path, video_id=None):
         "tracking_json": str(json_path),
         "annotated_video_directory": str(TRACKED_DIR / video_id),
         "tracked_video_path": tracked_video_path,
-        "records": records
+        "records": records,
+        "processed_frame_ids": sorted(processed_frame_ids),
+        "frame_stride": FRAME_STRIDE
     }
 
 

@@ -60,7 +60,10 @@ def extract_evidence(alert, frames):
             ]
         })
 
-    return {
+    # Check if this is an interaction-triggered alert
+    is_interaction = "person-object interaction" in (alert.explanation or "").lower()
+
+    result = {
         "video_id": alert.video_id,
         "anomaly_score": alert.anomaly_score,
         "anomaly_interval": {
@@ -69,3 +72,13 @@ def extract_evidence(alert, frames):
         },
         "tracks": evidence_tracks
     }
+
+    if is_interaction:
+        # Add interaction-specific information
+        result["alert_type"] = "person_object_interaction"
+        if len(alert.involved_track_ids) >= 2:
+            result["person_track_id"] = alert.involved_track_ids[0]
+            result["object_track_id"] = alert.involved_track_ids[1]
+        result["interaction_explanation"] = alert.explanation
+
+    return result

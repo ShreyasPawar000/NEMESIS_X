@@ -1,41 +1,61 @@
 from collections import deque
 import numpy as np
 from typing import Dict, Tuple
+
 from app.schemas import FramePayload
 
 
 class TemporalMemory:
+
     def __init__(self, window_size: int = 45):
         self.window_size = window_size
-        self.frames: deque[FramePayload] = deque(maxlen=window_size)
-        self.trajectories: Dict[int, deque[Tuple[float, float, float]]] = {}
+
+        self.frames: deque[FramePayload] = deque(
+            maxlen=window_size
+        )
+
+        self.trajectories: Dict[
+            int, deque[Tuple[float, float, float]]
+        ] = {}
+
+        # Track lifecycle management
+        self.frame_counter = 0
+        self.last_seen = {}
 
     def push(self, frame: FramePayload):
-        self.frames.append(frame)
 
-        active_ids = set()
+        self.frame_counter += 1
+        self.frames.append(frame)
 
         for det in frame.detections:
             tid = det.track_id
-            active_ids.add(tid)
 
             cx = (det.bbox[0] + det.bbox[2]) / 2.0
             cy = (det.bbox[1] + det.bbox[3]) / 2.0
 
             if tid not in self.trajectories:
-                self.trajectories[tid] = deque(maxlen=self.window_size)
+                self.trajectories[tid] = deque(
+                    maxlen=self.window_size
+                )
 
             self.trajectories[tid].append(
                 (frame.timestamp, cx, cy)
             )
 
+            # Update last observed frame
+            self.last_seen[tid] = self.frame_counter
+
         # Remove tracks that have disappeared for too long
         for tid in list(self.trajectories):
-            if tid not in active_ids:
-                if len(self.trajectories[tid]) == 0:
-                    del self.trajectories[tid]
+
+            last_frame = self.last_seen.get(tid, 0)
+
+            if self.frame_counter - last_frame > self.window_size:
+                del self.trajectories[tid]
+                self.last_seen.pop(tid, None)
 
     def extract_interaction_vector(self) -> np.ndarray:
+
         if not self.frames:
             return np.zeros(10, dtype=np.float32)
 
@@ -50,6 +70,7 @@ class TemporalMemory:
             len(self.frames[-2].detections)
             if len(self.frames) >= 2 else obj_count
         )
+
         count_change = abs(obj_count - previous_count)
 
         # 3 & 4. Spatial relationships
@@ -65,13 +86,18 @@ class TemporalMemory:
 
         for i in range(len(centers)):
             for j in range(i + 1, len(centers)):
+
                 dist = np.linalg.norm(
                     np.array(centers[i]) - np.array(centers[j])
                 )
+
                 distances.append(float(dist))
 
         min_distance = min(distances) if distances else 1.0
-        mean_distance = float(np.mean(distances)) if distances else 1.0
+
+        mean_distance = (
+            float(np.mean(distances)) if distances else 1.0
+        )
 
         # 5–8. Motion, acceleration and direction
         velocities = []
@@ -80,6 +106,7 @@ class TemporalMemory:
         stationary_count = 0
 
         for det in detections:
+
             tid = det.track_id
             pts = list(self.trajectories.get(tid, []))
 
@@ -90,6 +117,7 @@ class TemporalMemory:
             movements = []
 
             for i in range(1, len(pts)):
+
                 dt = pts[i][0] - pts[i - 1][0]
 
                 if dt <= 0.001:
@@ -114,12 +142,16 @@ class TemporalMemory:
 
             # Acceleration
             if len(movements) >= 2:
+
                 previous = movements[-2]
                 current = movements[-1]
 
-                avg_dt = (previous[3] + current[3]) / 2.0
+                avg_dt = (
+                    previous[3] + current[3]
+                ) / 2.0
 
                 if avg_dt > 0.001:
+
                     acceleration = abs(
                         current[0] - previous[0]
                     ) / avg_dt
@@ -127,26 +159,50 @@ class TemporalMemory:
                     accelerations.append(acceleration)
 
                 # Direction change
-                v1 = np.array([previous[1], previous[2]])
-                v2 = np.array([current[1], current[2]])
+                v1 = np.array([
+                    previous[1],
+                    previous[2]
+                ])
 
-                denom = np.linalg.norm(v1) * np.linalg.norm(v2)
+                v2 = np.array([
+                    current[1],
+                    current[2]
+                ])
+
+                denom = (
+                    np.linalg.norm(v1) *
+                    np.linalg.norm(v2)
+                )
 
                 if denom > 1e-7:
+
                     cosine = np.clip(
-                        np.dot(v1, v2) / denom, -1.0, 1.0
+                        np.dot(v1, v2) / denom,
+                        -1.0,
+                        1.0
                     )
 
                     angle = np.arccos(cosine)
+
                     direction_changes.append(float(angle))
 
         # Aggregate motion features
-        max_velocity = max(velocities) if velocities else 0.0
-        mean_velocity = float(np.mean(velocities)) if velocities else 0.0
+        max_velocity = (
+            max(velocities) if velocities else 0.0
+        )
 
-        max_acceleration = max(accelerations) if accelerations else 0.0
+        mean_velocity = (
+            float(np.mean(velocities))
+            if velocities else 0.0
+        )
+
+        max_acceleration = (
+            max(accelerations) if accelerations else 0.0
+        )
+
         mean_acceleration = (
-            float(np.mean(accelerations)) if accelerations else 0.0
+            float(np.mean(accelerations))
+            if accelerations else 0.0
         )
 
         mean_direction_change = (

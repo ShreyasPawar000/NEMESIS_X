@@ -15,7 +15,69 @@ def generate_explanation(alert, frames):
 
     evidence = extract_evidence(alert, frames)
 
-    prompt = f"""
+    # Check if this is an interaction-triggered alert
+    is_interaction = "person-object interaction" in (alert.explanation or "").lower()
+
+    if is_interaction:
+        prompt = f"""
+You are NEMESIS-X, an intelligent video investigation AI.
+
+Generate a professional, detailed INCIDENT REPORT using
+ONLY the supplied tracking evidence.
+
+REPORT FORMAT:
+
+# NEMESIS-X INCIDENT REPORT
+
+## 1. Incident Summary
+Summarize the detected person-object interaction pattern.
+
+## 2. Incident Details
+Include video ID, anomaly score, interaction score, start time and end time.
+Clarify that scores are not probabilities.
+
+## 3. Object and Track Analysis
+Describe the person track and object track involved.
+Mention the object class (e.g., handbag, backpack).
+
+## 4. Temporal and Movement Analysis
+Explain observed approach, proximity, object disappearance,
+and person movement away - where evidence is available.
+Note any gaps in observations.
+
+## 5. Evidence Analysis
+Mention supporting frame IDs and timestamps.
+Explicitly state if object disappearance is unverified.
+
+## 6. AI Assessment
+Explain what the evidence suggests.
+Clearly distinguish observations from hypotheses.
+State alternative explanations: occlusion, detector failure,
+tracking ID changes, object moved out of view.
+Do not declare theft, intent, or identity.
+
+## 7. Recommended Actions
+Suggest reasonable investigation steps.
+Do not claim criminal activity or intent.
+
+IMPORTANT:
+- Never invent events or activities.
+- Never assume suspicious intent.
+- Do not invent missing measurements.
+- Explicitly mention when disappearance is unverified.
+- Use professional investigation-report language.
+- Make the report detailed but concise.
+
+TRACKING EVIDENCE:
+{json.dumps(evidence, indent=2)}
+
+ALERT INFORMATION:
+{json.dumps(alert, indent=2, default=str)}
+
+Return the complete report in Markdown.
+"""
+    else:
+        prompt = f"""
 You are NEMESIS-X, an intelligent video investigation AI.
 
 Generate a professional, detailed INCIDENT REPORT using

@@ -8,7 +8,7 @@ from fastapi import (
     Form,
     HTTPException
 )
-
+from collections import deque
 from typing import List, Optional
 from pathlib import Path
 import asyncio
@@ -24,6 +24,12 @@ from app.services.anomaly import AnomalyEngine
 from app.services.reasoner import EvidenceReasoner
 from app.services.llm_explainer import generate_explanation
 from app.services.pdf_report import generate_pdf_report
+from app.services.interaction_analyzer import (
+    get_interaction_analyzer,
+    reset_interaction_analyzer,
+    analyze_interactions,
+    InteractionEvent
+)
 
 
 # ==========================================
@@ -52,8 +58,7 @@ video_sessions = {}
 connected_clients: List[WebSocket] = []
 
 ANOMALY_TRIGGER = 0.45
-WARMUP_ANOMALY_TRIGGER = 0.40
-WARMUP_CONSECUTIVE_FRAMES = 1
+MIN_CONSECUTIVE_ANOMALY_FRAMES = 3
 NORMAL_FRAMES_TO_RESET = 5
 
 SUPPORTED_VIDEO_FORMATS = {
@@ -70,17 +75,23 @@ def get_video_session(video_id: str):
     if video_id not in video_sessions:
 
         video_sessions[video_id] = {
-            "memory": TemporalMemory(window_size=40),
+    "memory": TemporalMemory(window_size=40),
 
-            "detector": AnomalyEngine(
-                warmup_frames=50,
-                contamination=0.08
-            ),
+    "detector": AnomalyEngine(
+        warmup_frames=20,
+        contamination=0.08
+    ),
 
-            "alert_active": False,
-            "normal_frames": 0,
-            "warmup_consecutive_anomaly": 0
-        }
+    "score_history": deque(maxlen=40),
+
+    "alert_active": False,
+    "normal_frames": 0,
+    "consecutive_anomaly": 0,
+    "processed_frame_ids": [],
+    "interaction_analyzer": get_interaction_analyzer(video_id),
+    "interaction_events": [],
+    "interaction_cooldown": 0  # Frame cooldown to avoid duplicate alerts
+}
 
         print(f"[SESSION] Created: {video_id}")
 
@@ -270,41 +281,73 @@ async def ingest_frame(frame: FramePayload):
     # Extract temporal features
     feats = memory.extract_interaction_vector()
 
+    # Capture calibration state BEFORE scoring
+    was_calibrated = detector.is_calibrated
+
     # Calculate anomaly score
     score = detector.score(
         feats,
         frame.frame_embedding
     )
 
-    # Determine frame status
-    is_warmup = not detector.is_calibrated
-
+    # Determine scoring state
+    is_warmup = not was_calibrated
     is_scored = (
-        detector.is_calibrated
+        was_calibrated
         and len(memory.frames) >= 10
     )
 
-    threshold = (
-        WARMUP_ANOMALY_TRIGGER
-        if is_warmup
-        else ANOMALY_TRIGGER
+    threshold = ANOMALY_TRIGGER
+    threshold_crossed = is_scored and score >= threshold
+
+    # Keep score history synchronized with calibrated observations.
+    if is_scored:
+        session["score_history"].append({
+            "frame_id": frame.frame_id,
+            "timestamp": frame.timestamp,
+            "score": float(score),
+            "track_ids": [
+                detection.track_id
+                for detection in frame.detections
+            ]
+        })
+
+    # Require several consecutive anomalous observations.
+    if threshold_crossed:
+        session["consecutive_anomaly"] += 1
+    else:
+        session["consecutive_anomaly"] = 0
+
+    # ======================================
+    # INTERACTION ANALYSIS
+    # ======================================
+
+    # Track processed frame IDs for interaction analysis
+    if frame.frame_id not in session["processed_frame_ids"]:
+        session["processed_frame_ids"].append(frame.frame_id)
+
+    # Run interaction analyzer
+    interaction_events = analyze_interactions(
+        frame.video_id,
+        frame,
+        session["processed_frame_ids"]
     )
 
-    threshold_crossed = (
-        score >= threshold
-        and (is_scored or is_warmup)
-    )
+    if interaction_events:
+        session["interaction_events"].extend(interaction_events)
+        print(
+            f"[INTERACTION] Video={frame.video_id} | "
+            f"Frame={frame.frame_id} | "
+            f"Events={len(interaction_events)}"
+        )
+        for event in interaction_events:
+            print(
+                f"  Person={event.person_track_id} Object={event.object_track_id}({event.object_label}) "
+                f"Dist={event.minimum_distance:.3f} Missing={event.object_missing_frames} "
+                f"Score={event.interaction_score:.2f} Status={event.evidence_status}"
+            )
 
     alert_emitted = False
-
-    # Track consecutive warmup anomalies
-    if is_warmup and score >= threshold:
-
-        session["warmup_consecutive_anomaly"] += 1
-
-    else:
-
-        session["warmup_consecutive_anomaly"] = 0
 
     print(
         f"[ANALYSIS] Video={frame.video_id} | "
@@ -321,31 +364,51 @@ async def ingest_frame(frame: FramePayload):
     alert_payload: Optional[AnomalyAlert] = None
 
     # ======================================
-    # ANOMALY DETECTION
+    # ALERT DECISION: Path A (Isolation Forest) OR Path B (Interaction)
     # ======================================
 
-    warmup_consecutive_met = (
-        is_warmup
-        and session["warmup_consecutive_anomaly"]
-        >= WARMUP_CONSECUTIVE_FRAMES
+    # Path A: Existing Isolation Forest condition
+    path_a_trigger = (
+        is_scored
+        and session["consecutive_anomaly"] >= MIN_CONSECUTIVE_ANOMALY_FRAMES
     )
 
-    should_trigger = (
-        score >= threshold
-        and len(memory.frames) >= 10
-        and (not is_warmup or warmup_consecutive_met)
-    )
+    # Path B: Interaction analyzer reports qualifying event
+    # Require: proximity + confirmed disappearance + cooldown
+    path_b_trigger = False
+    interaction_event = None
+
+    if session["interaction_events"]:
+        # Check most recent interaction event
+        latest_event = session["interaction_events"][-1]
+        path_b_trigger = (
+            latest_event.minimum_distance < 0.08 and  # proximity threshold
+            latest_event.disappearance_verified and    # confirmed disappearance
+            session["interaction_cooldown"] <= 0       # not in cooldown
+        )
+        if path_b_trigger:
+            interaction_event = latest_event
+
+    # Combined: trigger on Path A OR Path B
+    should_trigger = path_a_trigger or path_b_trigger
 
     if should_trigger:
 
         session["normal_frames"] = 0
         alert_emitted = True
 
+        # Set cooldown for interaction alerts to avoid duplicates
+        if path_b_trigger and not path_a_trigger:
+            session["interaction_cooldown"] = 30  # frames
+
         if not session["alert_active"]:
 
             session["alert_active"] = True
 
-            phase = "WARMUP" if is_warmup else "SCORED"
+            if path_b_trigger and not path_a_trigger:
+                phase = "INTERACTION"
+            else:
+                phase = "WARMUP" if is_warmup else "SCORED"
 
             print(
                 f"\n[ALERT] New anomaly detected ({phase}): "
@@ -355,10 +418,12 @@ async def ingest_frame(frame: FramePayload):
 
             # Generate evidence-based alert
             alert_payload = EvidenceReasoner.generate_alert(
-                window=list(memory.frames),
-                score=score,
-                video_id=frame.video_id
-            )
+    window=list(memory.frames),
+    score=score,
+    video_id=frame.video_id,
+    score_history=list(session["score_history"]),
+    interaction_event=interaction_event
+)
 
             # ==================================
             # GENERATE GEMINI REPORT
@@ -585,6 +650,10 @@ async def ingest_frame(frame: FramePayload):
         if is_scored:
             session["normal_frames"] += 1
 
+        # Decrement interaction cooldown
+        if session["interaction_cooldown"] > 0:
+            session["interaction_cooldown"] -= 1
+
         if session["normal_frames"] >= NORMAL_FRAMES_TO_RESET:
 
             if session["alert_active"]:
@@ -598,6 +667,18 @@ async def ingest_frame(frame: FramePayload):
     # ======================================
     # API RESPONSE
     # ======================================
+
+    # Interaction diagnostics
+    interaction_detected = len(session["interaction_events"]) > 0
+    latest_interaction = session["interaction_events"][-1] if session["interaction_events"] else None
+
+    alert_source = "none"
+    if path_a_trigger and path_b_trigger:
+        alert_source = "combined"
+    elif path_a_trigger:
+        alert_source = "isolation_forest"
+    elif path_b_trigger:
+        alert_source = "interaction"
 
     return {
         "status": "ok",
@@ -614,7 +695,14 @@ async def ingest_frame(frame: FramePayload):
             "warmup_samples": len(detector.warmup_samples),
             "warmup_frames_required": detector.warmup_frames,
             "normal_frames_count": session["normal_frames"],
-            "alert_active": session["alert_active"]
+            "consecutive_anomaly_frames": session["consecutive_anomaly"],
+            "alert_active": session["alert_active"],
+            "interaction_detected": interaction_detected,
+            "interaction_score": latest_interaction.interaction_score if latest_interaction else 0.0,
+            "interaction_status": latest_interaction.evidence_status if latest_interaction else "none",
+            "interaction_reasons": latest_interaction.reasons if latest_interaction else [],
+            "alert_trigger_source": alert_source,
+            "interaction_cooldown": session["interaction_cooldown"]
         }
     }
 
@@ -642,7 +730,8 @@ def health():
 
                 "alert_active": session["alert_active"],
 
-                "normal_frames": session["normal_frames"]
+                "normal_frames": session["normal_frames"],
+                "consecutive_anomaly": session["consecutive_anomaly"]
 
             }
 

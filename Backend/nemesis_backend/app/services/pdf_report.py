@@ -105,14 +105,28 @@ class PDFReportGenerator:
         pdf.ln(5)
 
         pdf.set_font("Helvetica", "", 11)
-        summary = (
-            f"An anomalous pattern was detected in video '{alert.video_id}' "
-            f"with an anomaly score of {alert.anomaly_score:.2f} "
-            f"between {alert.start_time:.1f}s and {alert.end_time:.1f}s. "
-            f"The detection was triggered by sudden kinematic deviation or spatial "
-            f"divergence from the learned baseline involving {len(alert.involved_track_ids)} "
-            f"tracked entities."
-        )
+
+        is_interaction = "person-object interaction" in (alert.explanation or "").lower()
+
+        if is_interaction:
+            summary = (
+                f"A person-object interaction was detected in video '{alert.video_id}' "
+                f"with an interaction score of {alert.anomaly_score:.2f} "
+                f"between {alert.start_time:.1f}s and {alert.end_time:.1f}s. "
+                f"The detection was triggered by a person approaching an object, "
+                f"proximity, object disappearance, and person moving away. "
+                f"This is a potential suspicious interaction - human review required."
+            )
+        else:
+            summary = (
+                f"An anomalous pattern was detected in video '{alert.video_id}' "
+                f"with an anomaly score of {alert.anomaly_score:.2f} "
+                f"between {alert.start_time:.1f}s and {alert.end_time:.1f}s. "
+                f"The detection was triggered by sudden kinematic deviation or spatial "
+                f"divergence from the learned baseline involving {len(alert.involved_track_ids)} "
+                f"tracked entities."
+            )
+
         pdf.multi_cell(0, 6, summary)
         pdf.ln(3)
 
@@ -133,6 +147,14 @@ class PDFReportGenerator:
             ("Involved Track IDs", ", ".join(map(str, alert.involved_track_ids))),
             ("Evidence Frames", ", ".join(map(str, alert.evidence_frames))),
         ]
+
+        if is_interaction and len(alert.involved_track_ids) >= 2:
+            details.insert(3, ("Person Track ID", str(alert.involved_track_ids[0])))
+            details.insert(4, ("Object Track ID", str(alert.involved_track_ids[1])))
+            # Try to extract object label from explanation
+            if "with a " in alert.explanation:
+                obj_label = alert.explanation.split("with a ")[1].split(" (track")[0]
+                details.insert(5, ("Object Class", obj_label))
 
         pdf.set_font("Helvetica", "", 11)
         for label, value in details:
@@ -272,18 +294,41 @@ class PDFReportGenerator:
         pdf.ln(5)
 
         pdf.set_font("Helvetica", "", 11)
-        assessment = (
-            f"The anomaly score of {alert.anomaly_score:.2f} indicates a deviation from the "
-            f"learned baseline of normal activity for this scene. The following observations "
-            f"are based solely on the tracking evidence:\n\n"
-            f"- {len(alert.involved_track_ids)} tracked entities were active during the anomaly window\n"
-            f"- The event occurred between {alert.start_time:.1f}s and {alert.end_time:.1f}s\n"
-            f"- Evidence frames: {', '.join(map(str, alert.evidence_frames))}\n\n"
-            f"Important: This score represents statistical deviation from baseline patterns. "
-            f"It does not indicate criminal intent, suspicious behavior, or any specific "
-            f"activity classification. Human review is required to determine the nature "
-            f"and significance of the observed pattern."
-        )
+
+        # Check if this is an interaction-triggered alert
+        is_interaction = "person-object interaction" in (alert.explanation or "").lower()
+
+        if is_interaction:
+            assessment = (
+                f"A person-object interaction was detected with an interaction score of "
+                f"{alert.anomaly_score:.2f} (note: this score reflects the interaction pathway, "
+                f"not the Isolation Forest anomaly score). The following observations "
+                f"are based solely on the tracking evidence:\n\n"
+                f"- Person track {alert.involved_track_ids[0] if alert.involved_track_ids else 'unknown'} "
+                f"interacted with a {alert.explanation.split('with a ')[1].split(' (track')[0] if 'with a ' in alert.explanation else 'object'} "
+                f"(track {alert.involved_track_ids[1] if len(alert.involved_track_ids) > 1 else 'unknown'})\n"
+                f"- The event occurred between {alert.start_time:.1f}s and {alert.end_time:.1f}s\n"
+                f"- Evidence frames: {', '.join(map(str, alert.evidence_frames))}\n\n"
+                f"Important: This detection indicates a potential suspicious interaction pattern "
+                f"(approach, proximity, object disappearance, person moving away). "
+                f"However, occlusion, detector failure, tracking ID changes, or the object "
+                f"moving out of view cannot be ruled out as alternative explanations. "
+                f"This does not establish theft, intent, or identity. Human review is required."
+            )
+        else:
+            assessment = (
+                f"The anomaly score of {alert.anomaly_score:.2f} indicates a deviation from the "
+                f"learned baseline of normal activity for this scene. The following observations "
+                f"are based solely on the tracking evidence:\n\n"
+                f"- {len(alert.involved_track_ids)} tracked entities were active during the anomaly window\n"
+                f"- The event occurred between {alert.start_time:.1f}s and {alert.end_time:.1f}s\n"
+                f"- Evidence frames: {', '.join(map(str, alert.evidence_frames))}\n\n"
+                f"Important: This score represents statistical deviation from baseline patterns. "
+                f"It does not indicate criminal intent, suspicious behavior, or any specific "
+                f"activity classification. Human review is required to determine the nature "
+                f"and significance of the observed pattern."
+            )
+
         pdf.multi_cell(0, 6, assessment)
         pdf.ln(5)
 
@@ -294,13 +339,25 @@ class PDFReportGenerator:
         pdf.line(10, pdf.get_y(), 200, pdf.get_y())
         pdf.ln(5)
 
-        actions = [
-            "Review the evidence screenshots and tracking data for the indicated time window",
-            "Cross-reference with other camera feeds if available",
-            "Verify if the anomaly corresponds to a known event or expected activity",
-            "Consider adjusting the anomaly threshold or calibration period if false positives occur",
-            "Archive this report for audit trail and pattern analysis"
-        ]
+        is_interaction = "person-object interaction" in (alert.explanation or "").lower()
+
+        if is_interaction:
+            actions = [
+                "Review the evidence screenshots focusing on the person-object interaction timeline",
+                "Verify if the object disappearance is confirmed across consecutive processed frames",
+                "Check for occlusion, camera movement, or detector failure as alternative explanations",
+                "Cross-reference with other camera feeds if available",
+                "Do not conclude theft or intent based solely on this detection",
+                "Archive this report for audit trail and pattern analysis"
+            ]
+        else:
+            actions = [
+                "Review the evidence screenshots and tracking data for the indicated time window",
+                "Cross-reference with other camera feeds if available",
+                "Verify if the anomaly corresponds to a known event or expected activity",
+                "Consider adjusting the anomaly threshold or calibration period if false positives occur",
+                "Archive this report for audit trail and pattern analysis"
+            ]
 
         pdf.set_font("Helvetica", "", 11)
         for i, action in enumerate(actions, 1):

@@ -86,7 +86,18 @@ def main():
 
     print("Sending detections to reasoning engine...")
 
-    for frame_id in sorted(frames):
+    # Get all processed frame IDs (including empty frames)
+    processed_frame_ids = result.get("processed_frame_ids", [])
+    frame_stride = result.get("frame_stride", 2)
+
+    # Create timestamp lookup for empty frames
+    # Calculate timestamp for each frame index based on original video
+    fps = result["fps"]
+    for frame_id in processed_frame_ids:
+        if frame_id not in timestamps:
+            timestamps[frame_id] = round((frame_id - 1) * frame_stride / fps, 3)
+
+    for frame_id in sorted(processed_frame_ids):
 
         detections = []
 
@@ -123,12 +134,14 @@ def main():
         if sent % 100 == 0:
             print(f"Frames transmitted: {sent}")
 
+    empty_frame_count = sum(1 for fid in processed_frame_ids if fid not in frames)
     summary = {
         "video_id": video_id,
         "processed_frames": result["processed_frames"],
         "detection_records": result["detection_records"],
         "unique_tracks": result["unique_tracks"],
         "frames_sent": sent,
+        "empty_frames_sent": empty_frame_count,
         "alerts": alerts
     }
 
