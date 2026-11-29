@@ -78,6 +78,10 @@ def process_video(video_path, video_id=None):
     if fps <= 0 or width <= 0 or height <= 0:
         raise ValueError("Invalid video properties.")
 
+    expected_sampled_frames = max(1, int(total_frames / FRAME_STRIDE))
+    print(f"Total source frames: {total_frames}")
+    print(f"Expected sampled frames: {expected_sampled_frames}")
+
     model = get_model()
 
     # Run YOLO + ByteTrack
@@ -106,6 +110,9 @@ def process_video(video_path, video_id=None):
 
         frame_index += 1
         processed_frame_ids.add(frame_index)
+
+        if frame_index % 5 == 0 or frame_index == 1:
+            print(f"Tracking frame: {frame_index}/{expected_sampled_frames}")
 
         if result.boxes is None or result.boxes.id is None:
             continue

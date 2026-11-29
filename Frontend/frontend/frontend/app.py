@@ -4,6 +4,7 @@ import json
 import uuid
 import sys
 import re
+import os
 import streamlit as st
 from pathlib import Path
 from components.api import get_health, start_alert_listener, drain_alerts
@@ -113,7 +114,6 @@ elif page == "Footage Review":
         st.video(video)
         st.success(f"Video loaded: {video.name}")
         if st.button("RUN NEMESIS-X ANALYSIS", type="primary"):
-            st.success("Analysis button triggered successfully!")
             project_root = Path(__file__).resolve().parents[3]
 
             cv_root = project_root / "computer_vision"
@@ -131,52 +131,118 @@ elif page == "Footage Review":
                 temp.write(video.getbuffer())
                 temp_path = Path(temp.name)
             try:
-                with st.spinner(
-                    "YOLO11n and ByteTrack are analysing your video..."
-                ):
-                    process = subprocess.run(
-                        [
-                            str(cv_python),
-                            str(processor),
-                            str(temp_path),
-                            api_url,
-                            video_id
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=3600
-                    )
-                st.code(process.stdout)
+                # Progress tracking UI
+                progress_bar = st.progress(0)
+                status_text = st.empty()
+                log_area = st.empty()
+                logs = []
+
+                status_text.info("🚀 Starting NEMESIS-X analysis...")
+
+                process = subprocess.Popen(
+                    [
+                        str(cv_python),
+                        str(processor),
+                        str(temp_path),
+                        api_url,
+                        video_id
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    universal_newlines=True,
+                    env={**os.environ, "PYTHONUNBUFFERED": "1"}
+                )
+
+                frames_processed = 0
+                frames_sent = 0
+                total_frames = None
+                result_data = None
+
+                # Read stdout line by line for real-time progress
+                for line in iter(process.stdout.readline, ''):
+                    if not line:
+                        break
+                    line = line.strip()
+                    logs.append(line)
+
+                    # Update progress based on output
+                    if "Expected sampled frames:" in line:
+                        try:
+                            total_frames = int(line.split(":")[1].strip())
+                        except:
+                            pass
+                    elif "Tracking frame:" in line:
+                        try:
+                            # Format: "Tracking frame: X/Y"
+                            current = int(line.split(":")[1].split("/")[0].strip())
+                            if total_frames and total_frames > 0:
+                                # First 50% of progress bar for tracking
+                                progress = min((current / total_frames) * 0.5, 0.5)
+                                progress_bar.progress(progress)
+                                status_text.info(f"🔍 Analyzing objects and tracks... ({current}/{total_frames})")
+                        except:
+                            pass
+                    elif "Frames transmitted:" in line:
+                        try:
+                            frames_sent = int(line.split(":")[1].strip())
+                            if total_frames and total_frames > 0:
+                                # Second 50% of progress bar for transmission
+                                progress = min(0.5 + (frames_sent / total_frames) * 0.5, 1.0)
+                                progress_bar.progress(progress)
+                                status_text.info(f"📡 Transmitting frames to reasoning engine... ({frames_sent}/{total_frames})")
+                        except:
+                            pass
+                    elif "Processing completed!" in line:
+                        status_text.info("✅ Object tracking complete. Beginning reasoning...")
+                        progress_bar.progress(0.5)
+                    elif "Sending detections to reasoning engine..." in line:
+                        status_text.info("📡 Beginning transmission to backend...")
+                        progress_bar.progress(0.5)
+                    elif line.startswith("NEMESIS_X_RESULT="):
+                        try:
+                            result_data = json.loads(line.split("=", 1)[1])
+                        except:
+                            pass
+
+                    # Show last 10 lines in log area
+                    log_area.code("\n".join(logs[-10:]), language="text")
+
+                # Wait for process to complete
+                process.wait(timeout=3600)
+
+                # Read any remaining stderr
+                stderr_output = process.stderr.read() if process.stderr else ""
+
                 if process.returncode != 0:
-                    st.error("Video processing failed.")
-                    st.code(process.stderr)
+                    progress_bar.empty()
+                    status_text.error("❌ Video processing failed.")
+                    if stderr_output:
+                        st.code(stderr_output)
+                    st.code("\n".join(logs))
                 else:
-                    st.success("Video analysis completed!")
-                    for line in process.stdout.splitlines():
-                        if line.startswith("NEMESIS_X_RESULT="):
-                            result = json.loads(
-                                line.split("=", 1)[1]
-                            )
-                            st.metric(
-                                "Frames Processed",
-                                result["processed_frames"]
-                            )
-                            st.metric(
-                                "Frames Sent",
-                                result["frames_sent"]
-                            )
-                            st.metric(
-                                "Unique Tracks",
-                                result["unique_tracks"]
-                            )
-                            for alert in result["alerts"]:
-                                st.session_state.alerts.append(alert)
-                            st.metric(
-                                "Alerts Generated",
-                                len(result["alerts"])
-                            )
+                    progress_bar.progress(1.0)
+                    status_text.success("✅ Video analysis completed!")
+
+                    if result_data:
+                        col1, col2, col3, col4 = st.columns(4)
+                        col1.metric("Frames Processed", result_data.get("processed_frames", 0))
+                        col2.metric("Frames Sent", result_data.get("frames_sent", 0))
+                        col3.metric("Unique Tracks", result_data.get("unique_tracks", 0))
+                        col4.metric("Alerts Generated", len(result_data.get("alerts", [])))
+
+                        for alert in result_data.get("alerts", []):
+                            st.session_state.alerts.append(alert)
+                    else:
+                        st.warning("Analysis completed but no result data parsed.")
+
             except subprocess.TimeoutExpired:
-                st.error("Processing timed out.")
+                progress_bar.empty()
+                status_text.error("⏱️ Processing timed out (1 hour limit).")
+            except Exception as e:
+                progress_bar.empty()
+                status_text.error(f"❌ Error: {str(e)}")
             finally:
                 temp_path.unlink(missing_ok=True)
 elif page == "Anomaly Desk":
@@ -263,26 +329,35 @@ probabilities of crime, intent, or danger. Human review is required.
             # PDF Report download button
             if alert.get("pdf_report_path"):
                 pdf_filename = Path(alert["pdf_report_path"]).name
-                if st.button(
-                    "⬇ DOWNLOAD PDF REPORT (WITH EVIDENCE SNAPSHOTS)",
-                    key=f"download_pdf_{index}_{safe_event_id}",
-                    use_container_width=True
-                ):
-                    with st.spinner("Downloading PDF report..."):
-                        from components.api import download_report
-                        pdf_content, error = download_report(api_url, pdf_filename)
-                        if error:
-                            st.error(f"Failed to download PDF: {error}")
-                        else:
-                            st.download_button(
-                                label="⬇ CLICK TO SAVE PDF",
-                                data=pdf_content,
-                                file_name=pdf_filename,
-                                mime="application/pdf",
-                                key=f"save_pdf_{index}_{safe_event_id}",
-                                use_container_width=True
-                            )
-                            st.success("PDF ready for download!")
+                # Use session state to persist PDF content across reruns
+                pdf_state_key = f"pdf_content_{safe_event_id}"
+
+                # Check if we already have the PDF content in session state
+                if pdf_state_key in st.session_state:
+                    pdf_content = st.session_state[pdf_state_key]
+                    st.download_button(
+                        label="⬇ DOWNLOAD PDF REPORT (WITH EVIDENCE SNAPSHOTS)",
+                        data=pdf_content,
+                        file_name=pdf_filename,
+                        mime="application/pdf",
+                        key=f"save_pdf_{index}_{safe_event_id}",
+                        use_container_width=True
+                    )
+                else:
+                    if st.button(
+                        "⬇ DOWNLOAD PDF REPORT (WITH EVIDENCE SNAPSHOTS)",
+                        key=f"download_pdf_{index}_{safe_event_id}",
+                        use_container_width=True
+                    ):
+                        with st.spinner("Downloading PDF report..."):
+                            from components.api import download_report
+                            pdf_content, error = download_report(api_url, pdf_filename)
+                            if error:
+                                st.error(f"Failed to download PDF: {error}")
+                            else:
+                                # Store in session state so the download button persists
+                                st.session_state[pdf_state_key] = pdf_content
+                                st.rerun()
             else:
                 st.info("PDF report with evidence snapshots not available for this alert. (PDF generation requires backend to have processed the tracked video)")
 
